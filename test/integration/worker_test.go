@@ -76,7 +76,7 @@ func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *g
 	}); err != nil {
 		t.Fatalf("Worker failed: %v, operation %+v, error %+v", err, w.Status.LastOperation, w.Status.LastError)
 	}
-	if len(w.Status.MachineDeployments) != 1 || len(w.Status.Resources) != 1 || w.Status.ProviderStatus == nil {
+	if len(w.Status.MachineDeployments) != 1 || len(w.Status.Resources) != 1 || w.Status.Resources[0].ResourceRef.Kind != "Secret" || w.Status.ProviderStatus == nil {
 		t.Fatal("missing worker deployment or migration state")
 	}
 	deployment := &machine.MachineDeployment{}
@@ -125,8 +125,9 @@ func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *g
 	if err := component.WaitCleanup(ctx); err != nil {
 		t.Fatal(err)
 	}
-	images := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ectobase-worker-images", Namespace: shootNS}}
-	for _, obj := range []client.Object{deployment, data, images} {
+	images := &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "ectobase-worker-images", Namespace: shootNS}}
+	legacy := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ectobase-worker-images", Namespace: shootNS}}
+	for _, obj := range []client.Object{deployment, data, images, legacy} {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
 			t.Errorf("expected removal of %T: %v", obj, err)
 		}

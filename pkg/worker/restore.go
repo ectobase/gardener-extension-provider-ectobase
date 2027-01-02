@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	garden "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	"github.com/gardener/gardener/pkg/utils/gardener/shootstate"
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	core "k8s.io/api/core/v1"
@@ -19,8 +20,9 @@ import (
 	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
-// Only the typed, non-secret class definition travels in the ConfigMap.
-// The target seed supplies its own credentials and current pool OS data.
+// Only typed, non-secret class definitions travel in the snapshot Secret.
+// The Secret's write permission protects the definitions from ConfigMap-only
+// writers. The target seed supplies its own credentials and current pool OS data.
 type classDefinition struct {
 	Spec     provider.Spec         `json:"spec"`
 	Template *machine.NodeTemplate `json:"nodeTemplate"`
@@ -31,18 +33,18 @@ type binding struct {
 	userData   []byte
 }
 
-func (d *delegate) readSnapshot(ctx context.Context) (*core.ConfigMap, error) {
+func (d *delegate) readSnapshot(ctx context.Context) (*core.Secret, error) {
 	if !slices.Contains(d.worker.Status.Resources, imageResource()) {
-		return nil, fmt.Errorf("missing Worker snapshot reference")
+		return nil, fmt.Errorf("missing trusted Worker snapshot reference; reconcile the source Worker with this extension and start a fresh target restore attempt")
 	}
-	cm := &core.ConfigMap{}
-	if err := d.reader.Get(ctx, d.imageKey(), cm); err != nil {
+	snapshot := &core.Secret{}
+	if err := d.reader.Get(ctx, d.imageKey(), snapshot); err != nil {
 		return nil, err
 	}
-	if cm.Labels[provider.ClusterLabel] != string(d.cluster.Shoot.UID) {
+	if snapshot.Labels[provider.ClusterLabel] != string(d.cluster.Shoot.UID) {
 		return nil, fmt.Errorf("Worker snapshot belongs to another Shoot")
 	}
-	return cm, nil
+	return snapshot, nil
 }
 
 // Include classes still present from earlier revisions during a rolling
@@ -91,6 +93,10 @@ func (d *delegate) checkRestoredDeployments() error {
 // deployments before asking the delegate to create classes. The snapshot
 // contains the original class names even if the current profile hash changed.
 func (d *delegate) classesForDeployment(ctx context.Context) (map[string]binding, error) {
+	if last := d.worker.Status.LastOperation; last != nil && last.Type == garden.LastOperationTypeRestore && d.worker.Status.State != nil &&
+		slices.Contains(d.worker.Status.Resources, legacyImageResource()) && !slices.Contains(d.worker.Status.Resources, imageResource()) {
+		return nil, fmt.Errorf("missing trusted Worker snapshot reference; reconcile the source Worker with this extension and start a fresh target restore attempt")
+	}
 	result := maps.Clone(d.plan.classes)
 	var saved map[string]classDefinition
 	for _, dep := range d.plan.deployments {
@@ -115,11 +121,11 @@ func (d *delegate) classesForDeployment(ctx context.Context) (map[string]binding
 			continue
 		}
 		if saved == nil {
-			cm, err := d.readSnapshot(ctx)
+			snapshot, err := d.readSnapshot(ctx)
 			if err != nil {
 				return nil, err
 			}
-			if err := json.Unmarshal([]byte(cm.Data["classes.json"]), &saved); err != nil {
+			if err := json.Unmarshal(snapshot.Data["classes.json"], &saved); err != nil {
 				return nil, fmt.Errorf("invalid Worker class snapshot")
 			}
 		}

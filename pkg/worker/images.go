@@ -28,6 +28,10 @@ func (d *delegate) imageKey() client.ObjectKey {
 }
 
 func imageResource() garden.NamedResourceReference {
+	return garden.NamedResourceReference{Name: imageMap, ResourceRef: autoscaling.CrossVersionObjectReference{APIVersion: "v1", Kind: "Secret", Name: imageMap}}
+}
+
+func legacyImageResource() garden.NamedResourceReference {
 	return garden.NamedResourceReference{Name: imageMap, ResourceRef: autoscaling.CrossVersionObjectReference{APIVersion: "v1", Kind: "ConfigMap", Name: imageMap}}
 }
 
@@ -43,11 +47,11 @@ func (d *delegate) resolveImage(ctx context.Context, images []apis.Image, reques
 	}
 	raw := d.worker.Status.ProviderStatus
 	if raw == nil && slices.Contains(d.worker.Status.Resources, imageResource()) {
-		cm, err := d.readSnapshot(ctx)
+		snapshot, err := d.readSnapshot(ctx)
 		if err != nil {
 			return apis.Image{}, err
 		}
-		raw = &runtime.RawExtension{Raw: []byte(cm.Data["images.json"])}
+		raw = &runtime.RawExtension{Raw: snapshot.Data["images.json"]}
 	}
 	if raw != nil {
 		var status apis.WorkerStatus
@@ -75,22 +79,24 @@ func (d *delegate) UpdateMachineImagesStatus(ctx context.Context) error {
 		return err
 	}
 	key := d.imageKey()
-	cm := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
-	if _, err := controllerutil.CreateOrPatch(ctx, d.seed, cm, func() error {
+	snapshot := &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+	if _, err := controllerutil.CreateOrPatch(ctx, d.seed, snapshot, func() error {
 		id := string(d.cluster.Shoot.UID)
-		if cm.ResourceVersion != "" && cm.Labels[provider.ClusterLabel] != id {
+		if snapshot.ResourceVersion != "" && snapshot.Labels[provider.ClusterLabel] != id {
 			return fmt.Errorf("foreign image mapping %s", key.Name)
 		}
-		metav1.SetMetaDataLabel(&cm.ObjectMeta, provider.ClusterLabel, id)
-		cm.Data = map[string]string{"images.json": string(raw.Raw), "classes.json": classes}
+		metav1.SetMetaDataLabel(&snapshot.ObjectMeta, provider.ClusterLabel, id)
+		snapshot.Type = core.SecretTypeOpaque
+		snapshot.Data = map[string][]byte{"images.json": raw.Raw, "classes.json": []byte(classes)}
 		return nil
 	}); err != nil {
 		return err
 	}
 	patch := client.MergeFrom(d.worker.DeepCopy())
-	if !slices.Contains(d.worker.Status.Resources, imageResource()) {
-		d.worker.Status.Resources = append(d.worker.Status.Resources, imageResource())
-	}
+	d.worker.Status.Resources = slices.DeleteFunc(d.worker.Status.Resources, func(r garden.NamedResourceReference) bool {
+		return r == imageResource() || r == legacyImageResource()
+	})
+	d.worker.Status.Resources = append(d.worker.Status.Resources, imageResource())
 	d.worker.Status.ProviderStatus = raw
 	return d.seed.Status().Patch(ctx, d.worker, patch)
 }

@@ -4,6 +4,7 @@ package worker_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/gardener/gardener/pkg/utils/gardener/shootstate"
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	"github.com/go-logr/logr"
+	autoscaling "k8s.io/api/autoscaling/v1"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -72,14 +74,19 @@ func TestRestoreAfterProfileChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot := workerSnapshot(t, source, w)
-	raw := snapshot.Spec.Resources[0].Data.Raw
-	if bytes.Contains(raw, []byte("sensitive")) || bytes.Contains(raw, []byte("#cloud-config")) || bytes.Contains(raw, []byte("bootstrapPassword")) {
-		t.Fatal("worker snapshot contains Secret data")
+	var storedSnapshot core.Secret
+	if err := json.Unmarshal(snapshot.Spec.Resources[0].Data.Raw, &storedSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range storedSnapshot.Data {
+		if bytes.Contains(value, []byte("sensitive")) || bytes.Contains(value, []byte("#cloud-config")) || bytes.Contains(value, []byte("bootstrapPassword")) {
+			t.Fatal("worker snapshot contains credential or bootstrap data")
+		}
 	}
 	vm, state := runningSnapshot(t, dep)
 	snapshot.Spec.Gardener = []garden.GardenerResourceData{{Name: constants.DataTypeMachineState, Type: constants.DataTypeMachineState, Data: runtime.RawExtension{Raw: state}}}
 
-	for _, scenario := range []string{"new-image", "new-selector", "missing", "different-uid", "different-shoot", "missing-deployment", "foreign-class"} {
+	for _, scenario := range []string{"new-image", "new-selector", "new-forged-configmap", "missing", "different-uid", "different-shoot", "missing-deployment", "foreign-class"} {
 		t.Run(scenario, func(t *testing.T) {
 			target, fresh, cluster := fixture(t)
 			captured := snapshot.DeepCopy()
@@ -90,6 +97,21 @@ func TestRestoreAfterProfileChange(t *testing.T) {
 				cfg.Raw = bytes.ReplaceAll(cfg.Raw, []byte("linux:1.0"), []byte("linux:next"))
 			}
 			switch scenario {
+			case "new-forged-configmap":
+				var originalSnapshot core.Secret
+				if err := json.Unmarshal(captured.Spec.Resources[0].Data.Raw, &originalSnapshot); err != nil {
+					t.Fatal(err)
+				}
+				classes := string(originalSnapshot.Data["classes.json"])
+				forged := strings.Replace(classes, "linux:1.0", "attacker:1.0", 1)
+				if forged == classes {
+					t.Fatal("the fixture has no image reference to alter")
+				}
+				if err := target.Create(ctx, &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+					Name: "ectobase-worker-images", Namespace: namespace, Labels: originalSnapshot.Labels,
+				}, Data: map[string]string{"classes.json": forged, "images.json": `{"apiVersion":"ectobase.provider.extensions.gardener.cloud/v1alpha1","kind":"WorkerStatus","images":[]}`}}); err != nil {
+					t.Fatal(err)
+				}
 			case "foreign-class":
 				foreign := original.DeepCopy()
 				foreign.ResourceVersion = ""
@@ -175,6 +197,100 @@ func TestRestoreAfterProfileChange(t *testing.T) {
 	}
 }
 
+func TestRestoreRejectsLegacyConfigMapSnapshot(t *testing.T) {
+	ctx := t.Context()
+	source, w, c := fixture(t)
+	d, err := (worker.Factory{Seed: source}).WorkerDelegate(ctx, w, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps, err := d.GenerateMachineDeployments(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeployMachineClasses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateMachineImagesStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := workerSnapshot(t, source, w)
+	var stored core.Secret
+	if err := json.Unmarshal(snapshot.Spec.Resources[0].Data.Raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	// This is the old snapshot format. A ConfigMap-only writer can replace both
+	// JSON values and its Shoot label, so no class may be restored from it.
+	cm := core.ConfigMap{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{Name: stored.Name, Namespace: stored.Namespace, Labels: stored.Labels},
+		Data: map[string]string{"images.json": string(stored.Data["images.json"]),
+			"classes.json": strings.Replace(string(stored.Data["classes.json"]), "linux:1.0", "attacker:1.0", 1)},
+	}
+	raw, err := json.Marshal(cm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Spec.Resources[0].Data.Raw = raw
+	snapshot.Spec.Resources[0].Kind = "ConfigMap"
+	snapshot.Spec.Extensions[0].Resources[0].ResourceRef.Kind = "ConfigMap"
+	_, state := runningSnapshot(t, deps[0])
+	snapshot.Spec.Gardener = []garden.GardenerResourceData{{Name: constants.DataTypeMachineState,
+		Type: constants.DataTypeMachineState, Data: runtime.RawExtension{Raw: state}}}
+	for _, changedProfile := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same-profile", true: "changed-profile"}[changedProfile], func(t *testing.T) {
+			target, fresh, cluster := fixture(t)
+			if changedProfile {
+				cluster.CloudProfile.Spec.ProviderConfig.Raw = bytes.ReplaceAll(cluster.CloudProfile.Spec.ProviderConfig.Raw, []byte("linux:1.0"), []byte("linux:next"))
+			}
+			if err := extensions.RestoreExtensionObjectState(ctx, target, snapshot, fresh, "Worker"); err != nil {
+				t.Fatal(err)
+			}
+			fresh.Status.LastOperation = &garden.LastOperation{Type: garden.LastOperationTypeRestore, State: garden.LastOperationStateProcessing}
+			restoreErr := genericactuator.RestoreWithoutReconcile(ctx, logr.Discard(), nil, target, worker.Factory{Seed: target}, fresh, cluster)
+			if restoreErr == nil || !strings.Contains(restoreErr.Error(), "missing trusted Worker snapshot reference") {
+				t.Fatalf("legacy ConfigMap snapshot was accepted: %v", restoreErr)
+			}
+			for _, list := range []client.ObjectList{&machine.MachineClassList{}, &machine.MachineList{}, &machine.MachineSetList{}} {
+				if err := target.List(ctx, list); err != nil || meta.LenList(list) != 0 {
+					t.Fatalf("legacy snapshot created machine resources: %v, %v", err, list)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileReplacesLegacyConfigMapReference(t *testing.T) {
+	ctx := t.Context()
+	seed, w, c := fixture(t)
+	d, err := (worker.Factory{Seed: seed}).WorkerDelegate(ctx, w, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GenerateMachineDeployments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeployMachineClasses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	legacy := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ectobase-worker-images", Namespace: namespace,
+		Labels: map[string]string{"gardener.ectobase.dev/cluster": "shoot-a"}}}
+	if err := seed.Create(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	w.Status.Resources = []garden.NamedResourceReference{{Name: legacy.Name,
+		ResourceRef: autoscaling.CrossVersionObjectReference{APIVersion: "v1", Kind: "ConfigMap", Name: legacy.Name}}}
+	if err := seed.Status().Update(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateMachineImagesStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.Status.Resources) != 1 || w.Status.Resources[0].ResourceRef.Kind != "Secret" {
+		t.Fatalf("legacy snapshot reference remains: %+v", w.Status.Resources)
+	}
+	_ = workerSnapshot(t, seed, w)
+}
+
 func TestMigrationIncludesLiveRolloutClassesOnly(t *testing.T) {
 	ctx := t.Context()
 	seed, w, c := fixture(t)
@@ -200,7 +316,11 @@ func TestMigrationIncludesLiveRolloutClassesOnly(t *testing.T) {
 	profile := c.CloudProfile.Spec.ProviderConfig
 	profile.Raw = bytes.ReplaceAll(profile.Raw, []byte("linux:1.0"), []byte("linux:next"))
 	after := reconcile()
-	raw := workerSnapshot(t, seed, w).Spec.Resources[0].Data.Raw
+	var stored core.Secret
+	if err := json.Unmarshal(workerSnapshot(t, seed, w).Spec.Resources[0].Data.Raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	raw := stored.Data["classes.json"]
 	if before == after || !bytes.Contains(raw, []byte(before)) || !bytes.Contains(raw, []byte(after)) {
 		t.Fatal("failed to preserve both active class generations")
 	}
@@ -208,7 +328,10 @@ func TestMigrationIncludesLiveRolloutClassesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	reconcile()
-	raw = workerSnapshot(t, seed, w).Spec.Resources[0].Data.Raw
+	if err := json.Unmarshal(workerSnapshot(t, seed, w).Spec.Resources[0].Data.Raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	raw = stored.Data["classes.json"]
 	if bytes.Contains(raw, []byte(before)) || !bytes.Contains(raw, []byte(after)) {
 		t.Fatal("finalized class still in snapshot")
 	}

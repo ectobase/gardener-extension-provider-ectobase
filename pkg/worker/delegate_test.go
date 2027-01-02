@@ -19,6 +19,7 @@ import (
 	"github.com/go-logr/logr"
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -297,6 +298,19 @@ func TestRestoreImagesFromGardenletState(t *testing.T) {
 	if err := extensions.RestoreExtensionObjectState(ctx, target, snapshot, fresh, "Worker"); err != nil {
 		t.Fatal(err)
 	}
+	var stored core.Secret
+	if err := json.Unmarshal(snapshot.Spec.Resources[0].Data.Raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	forgedImages := strings.Replace(string(stored.Data["images.json"]), "linux:1.0", "attacker:1.0", 1)
+	if forgedImages == string(stored.Data["images.json"]) {
+		t.Fatal("the fixture has no image reference to alter")
+	}
+	if err := target.Create(ctx, &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: "ectobase-worker-images", Namespace: namespace, Labels: stored.Labels,
+	}, Data: map[string]string{"images.json": forgedImages}}); err != nil {
+		t.Fatal(err)
+	}
 	cluster.CloudProfile.Spec.ProviderConfig.Raw = []byte(strings.Replace(string(cluster.CloudProfile.Spec.ProviderConfig.Raw), "1.0.0", "2.0.0", 1))
 	restored, err := (worker.Factory{Seed: target}).WorkerDelegate(ctx, fresh, cluster)
 	if err != nil {
@@ -349,9 +363,32 @@ func TestDeleteDoesNotRebuildRemovedPools(t *testing.T) {
 func TestDeleteOfUnprovisionedWorkerNeedsNoCredentialsFinalizer(t *testing.T) {
 	seed, w, c := fixture(t)
 	a := worker.Actuator{Seed: seed, Reader: seed}
+	snapshots := []client.Object{
+		&core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "ectobase-worker-images", Namespace: namespace, Labels: map[string]string{provider.ClusterLabel: string(c.Shoot.UID)}}},
+		&core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ectobase-worker-images", Namespace: namespace, Labels: map[string]string{provider.ClusterLabel: string(c.Shoot.UID)}}},
+	}
+	for _, snapshot := range snapshots {
+		if err := seed.Create(t.Context(), snapshot); err != nil {
+			t.Fatal(err)
+		}
+	}
 	c.CloudProfile = nil
 	if err := a.Delete(t.Context(), logr.Discard(), w, c); err != nil {
 		t.Fatal(err)
+	}
+	for _, snapshot := range snapshots {
+		if err := seed.Get(t.Context(), client.ObjectKeyFromObject(snapshot), snapshot); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected snapshot cleanup of %T: %v", snapshot, err)
+		}
+	}
+}
+
+func TestDeleteOfUnprovisionedWorkerRequiresShootIdentity(t *testing.T) {
+	seed, w, c := fixture(t)
+	c.Shoot = nil
+	a := worker.Actuator{Seed: seed, Reader: seed}
+	if err := a.Delete(t.Context(), logr.Discard(), w, c); err == nil || !strings.Contains(err.Error(), "missing Shoot identity") {
+		t.Fatalf("delete without Shoot identity: %v", err)
 	}
 }
 
@@ -419,14 +456,14 @@ func workerSnapshot(t *testing.T, source client.Client, w *ext.Worker) *garden.S
 		t.Fatal("expected a reference to image metadata without occupying Gardener machine state")
 	}
 	ref := w.Status.Resources[0].ResourceRef
-	if ref.Kind != "ConfigMap" || ref.APIVersion != "v1" {
+	if ref.Kind != "Secret" || ref.APIVersion != "v1" {
 		t.Fatalf("unexpected resource %+v", ref)
 	}
-	data := &core.ConfigMap{}
+	data := &core.Secret{}
 	if err := source.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, data); err != nil {
 		t.Fatal(err)
 	}
-	data.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}
+	data.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}
 	raw, err := json.Marshal(data)
 	if err != nil {
 		t.Fatal(err)

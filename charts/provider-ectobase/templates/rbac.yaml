@@ -61,7 +61,7 @@ rules:
 - apiGroups: [""]
   resources: [configmaps]
   resourceNames: [ectobase-worker-images]
-  verbs: [patch, delete]
+  verbs: [delete]
 - apiGroups: [apps]
   resources: [deployments]
   verbs: [get, list, watch]

@@ -61,14 +61,25 @@ func (d *delegate) PostDeleteHook(ctx context.Context) error {
 }
 
 func removeImages(ctx context.Context, seed client.Client, w *ext.Worker, c *controller.Cluster) error {
-	cm := &core.ConfigMap{}
-	if err := seed.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: imageMap}, cm); err != nil {
-		return client.IgnoreNotFound(err)
+	if c.Shoot == nil || c.Shoot.UID == "" {
+		return fmt.Errorf("missing Shoot identity")
 	}
-	if c.Shoot == nil || c.Shoot.UID == "" || cm.Labels[provider.ClusterLabel] != string(c.Shoot.UID) {
-		return nil
+	for _, obj := range []client.Object{&core.Secret{}, &core.ConfigMap{}} {
+		if err := seed.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: imageMap}, obj); err != nil {
+			if err := client.IgnoreNotFound(err); err != nil {
+				return err
+			}
+			continue
+		}
+		if obj.GetLabels()[provider.ClusterLabel] != string(c.Shoot.UID) {
+			continue
+		}
+		uid, version := obj.GetUID(), obj.GetResourceVersion()
+		if err := client.IgnoreNotFound(seed.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &version})); err != nil {
+			return err
+		}
 	}
-	return client.IgnoreNotFound(seed.Delete(ctx, cm, client.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}))
+	return nil
 }
 
 // The generic actuator redeploys classes before deletion to refresh the
